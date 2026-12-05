@@ -1,0 +1,383 @@
+@define-color app_bg rgba(17, 17, 27, 0.94);
+@define-color app_surface rgba(255, 255, 255, 0.035);
+@define-color app_surface_hi rgba(51, 204, 255, 0.075);
+@define-color app_text #ffffff;
+@define-color app_muted rgba(255, 255, 255, 0.56);
+@define-color app_cyan #33ccff;
+@define-color app_mint #00ff99;
+@define-color app_amber #ffcc66;
+@define-color app_red #ff6666;
+
+* {
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 12px;
+}
+
+window#torrent-app-window {
+  background: @app_bg;
+  color: @app_text;
+}
+
+.topbar {
+  background: rgba(12, 12, 20, 0.72);
+  border-bottom: 1px solid rgba(51, 204, 255, 0.18);
+  padding: 12px 16px;
+}
+
+.app-brand-icon {
+  color: @app_cyan;
+  font-size: 19px;
+}
+
+.app-title {
+  color: @app_text;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.vpn-chip {
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid rgba(154, 169, 181, 0.28);
+  background: rgba(255, 255, 255, 0.05);
+  color: @app_muted;
+}
+
+.vpn-chip.connected {
+  border-color: rgba(0, 255, 153, 0.44);
+  background: rgba(0, 255, 153, 0.10);
+  color: @app_mint;
+}
+
+.vpn-chip.busy {
+  border-color: rgba(255, 204, 102, 0.45);
+  background: rgba(255, 204, 102, 0.10);
+  color: @app_amber;
+}
+
+.vpn-chip.error {
+  border-color: rgba(255, 102, 102, 0.45);
+  background: rgba(255, 102, 102, 0.12);
+  color: @app_red;
+}
+
+.toolbar-strip {
+  background: rgba(15, 15, 24, 0.55);
+  border-bottom: 1px solid rgba(51, 204, 255, 0.12);
+  padding: 9px 16px;
+}
+
+button {
+  background-image: none;
+  box-shadow: none;
+  text-shadow: none;
+  transition: background-color 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+button:focus-visible,
+entry:focus-within {
+  outline: 1px solid rgba(0, 255, 153, 0.65);
+  outline-offset: 1px;
+}
+
+button.action-pill {
+  color: @app_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+  border-radius: 8px;
+  padding: 5px 11px;
+  min-height: 28px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.action-pill:hover {
+  color: @app_mint;
+  background: rgba(0, 255, 153, 0.13);
+  border-color: rgba(0, 255, 153, 0.50);
+}
+
+button.primary-start {
+  color: @app_mint;
+  background: rgba(0, 255, 153, 0.13);
+  border: 1px solid rgba(0, 255, 153, 0.46);
+  border-radius: 8px;
+  padding: 6px 14px;
+  min-height: 30px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+button.primary-start:hover {
+  color: @app_text;
+  background: rgba(0, 255, 153, 0.25);
+  border-color: rgba(0, 255, 153, 0.78);
+}
+
+button.shutdown-btn {
+  color: @app_red;
+  background: rgba(255, 102, 102, 0.10);
+  border: 1px solid rgba(255, 102, 102, 0.34);
+  border-radius: 8px;
+  padding: 5px 11px;
+  min-height: 28px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.shutdown-btn:hover {
+  color: @app_text;
+  background: rgba(255, 102, 102, 0.26);
+  border-color: rgba(255, 102, 102, 0.76);
+}
+
+button.filter-pill {
+  color: @app_muted;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 3px 10px;
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.filter-pill:hover {
+  color: @app_text;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+button.filter-pill.selected {
+  color: @app_cyan;
+  background: rgba(51, 204, 255, 0.12);
+  border-color: rgba(51, 204, 255, 0.34);
+}
+
+button.row-icon-btn {
+  color: rgba(255, 255, 255, 0.76);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  padding: 4px 9px;
+  min-height: 26px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+button.row-icon-btn:hover {
+  color: @app_cyan;
+  background: rgba(51, 204, 255, 0.12);
+  border-color: rgba(51, 204, 255, 0.38);
+}
+
+button.row-icon-btn.danger:hover {
+  color: @app_red;
+  background: rgba(255, 102, 102, 0.14);
+  border-color: rgba(255, 102, 102, 0.45);
+}
+
+button.row-icon-btn.active {
+  color: @app_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border-color: rgba(0, 255, 153, 0.42);
+}
+
+entry.dark-entry {
+  color: @app_text;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(51, 204, 255, 0.24);
+  border-radius: 8px;
+  padding: 5px 10px;
+  min-height: 28px;
+}
+
+.magnet-bar {
+  background: rgba(51, 204, 255, 0.075);
+  border-bottom: 1px solid rgba(51, 204, 255, 0.26);
+  padding: 10px 16px;
+}
+
+.notice-banner {
+  margin: 10px 16px 0 16px;
+  border-radius: 9px;
+  padding: 9px 12px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.notice-banner.ok {
+  color: @app_mint;
+  background: rgba(0, 255, 153, 0.09);
+  border: 1px solid rgba(0, 255, 153, 0.32);
+}
+
+.notice-banner.info {
+  color: @app_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.32);
+}
+
+.notice-banner.warn {
+  color: @app_amber;
+  background: rgba(255, 204, 102, 0.09);
+  border: 1px solid rgba(255, 204, 102, 0.34);
+}
+
+.notice-banner.fail {
+  color: @app_red;
+  background: rgba(255, 102, 102, 0.10);
+  border: 1px solid rgba(255, 102, 102, 0.34);
+}
+
+.hero-card {
+  background: @app_surface;
+  border: 1px solid rgba(51, 204, 255, 0.22);
+  border-radius: 14px;
+  padding: 28px 32px;
+}
+
+.hero-icon {
+  font-size: 38px;
+  color: @app_muted;
+}
+
+.hero-icon.amber {
+  color: @app_amber;
+}
+
+.hero-icon.cyan {
+  color: @app_cyan;
+}
+
+.hero-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: @app_text;
+}
+
+.hero-subtitle {
+  font-size: 12px;
+  color: @app_muted;
+}
+
+.meta-key {
+  color: @app_muted;
+  font-size: 11px;
+}
+
+.meta-val {
+  color: @app_text;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.meta-val.cyan { color: @app_cyan; }
+.meta-val.mint { color: @app_mint; }
+.meta-val.amber { color: @app_amber; }
+.meta-val.red { color: @app_red; }
+
+.torrent-card {
+  background: @app_surface;
+  border: 1px solid rgba(51, 204, 255, 0.16);
+  border-radius: 11px;
+  padding: 12px 14px;
+}
+
+.torrent-card.selected {
+  background: @app_surface_hi;
+  border-color: rgba(0, 255, 153, 0.42);
+}
+
+.torrent-name {
+  color: @app_text;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.torrent-pct {
+  color: @app_cyan;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.torrent-pct.mint {
+  color: @app_mint;
+}
+
+.torrent-meta {
+  color: @app_muted;
+  font-size: 11px;
+}
+
+.state-glyph {
+  font-size: 16px;
+}
+
+.state-glyph.mint { color: @app_mint; }
+.state-glyph.cyan { color: @app_cyan; }
+.state-glyph.amber { color: @app_amber; }
+.state-glyph.red { color: @app_red; }
+.state-glyph.muted { color: @app_muted; }
+
+.confirm-bar {
+  background: rgba(255, 102, 102, 0.08);
+  border: 1px solid rgba(255, 102, 102, 0.28);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+progressbar.torrent-progress trough {
+  background: rgba(255, 255, 255, 0.10);
+  border-radius: 4px;
+  min-height: 6px;
+}
+
+progressbar.torrent-progress progress {
+  background-image: linear-gradient(90deg, @app_cyan, @app_mint);
+  border-radius: 4px;
+  min-height: 6px;
+}
+
+.inspector-panel {
+  background: rgba(11, 11, 19, 0.88);
+  border-top: 1px solid rgba(51, 204, 255, 0.26);
+  padding: 12px 16px;
+}
+
+.file-row {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(51, 204, 255, 0.12);
+  border-radius: 7px;
+  padding: 6px 10px;
+}
+
+.statusbar {
+  background: rgba(10, 10, 18, 0.80);
+  border-top: 1px solid rgba(51, 204, 255, 0.14);
+  padding: 7px 16px;
+  color: @app_muted;
+  font-size: 11px;
+}
+
+.stat-dl {
+  color: @app_mint;
+  font-weight: 700;
+}
+
+.stat-up {
+  color: @app_cyan;
+  font-weight: 700;
+}
+
+button:disabled {
+  opacity: 0.45;
+}
+
+tooltip {
+  color: @app_text;
+  background: rgba(17, 17, 27, 0.96);
+  border: 1px solid rgba(51, 204, 255, 0.3);
+  border-radius: 7px;
+}

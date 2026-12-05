@@ -1,0 +1,20 @@
+// Merge into ~/.config/waybar/config.jsonc, then add "custom/torrent" to one of
+// your module lists, e.g. "modules-right": ["custom/torrent", ...].
+//
+// Left-click:   toggle the control popup
+// Right-click:  start or shut down Proton VPN + qBittorrent
+// Middle-click: open the native GTK 4 Torrent VPN app
+{
+    "custom/torrent": {
+        "exec": "~/.local/bin/waybar-torrent-panel --waybar",
+        "return-type": "json",
+        "format": "{text}",
+        "interval": 30,
+        "signal": 11,
+        "on-click": "/usr/bin/gapplication action org.waybar.TorrentPanel toggle",
+        "on-click-right": "/usr/bin/gapplication action org.waybar.TorrentPanel toggle-power",
+        "on-click-middle": "/usr/bin/gapplication action org.waybar.TorrentPanel open-app",
+        "tooltip": true,
+        "escape": true
+    }
+}

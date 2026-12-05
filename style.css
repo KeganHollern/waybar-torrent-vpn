@@ -1,0 +1,336 @@
+@define-color tv_bg rgba(17, 17, 27, 0.88);
+@define-color tv_text #ffffff;
+@define-color tv_muted rgba(255, 255, 255, 0.56);
+@define-color tv_cyan #33ccff;
+@define-color tv_mint #00ff99;
+@define-color tv_amber #ffcc66;
+@define-color tv_red #ff6666;
+
+* {
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 12px;
+}
+
+window#tv-overlay {
+  background: transparent;
+}
+
+#tv-card-frame {
+  background: transparent;
+  border: 2px solid transparent;
+  border-image-source: url("gradient-border.svg");
+  border-image-slice: 14;
+  border-image-width: 14px;
+  border-image-repeat: stretch;
+  border-radius: 15px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.38), 0 6px 16px rgba(0, 0, 0, 0.24);
+}
+
+#tv-card {
+  color: @tv_text;
+  background: @tv_bg;
+  border-radius: 13px;
+  padding: 17px;
+}
+
+.tv-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.tv-subtitle {
+  color: @tv_muted;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.tv-subtitle.on-accent {
+  color: rgba(51, 204, 255, 0.90);
+}
+
+.tv-subtitle.active-accent {
+  color: @tv_mint;
+}
+
+.tv-subtitle.busy-accent {
+  color: @tv_amber;
+}
+
+.tv-subtitle.error-accent {
+  color: @tv_red;
+}
+
+button {
+  background-image: none;
+  box-shadow: none;
+  text-shadow: none;
+  transition: background-color 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+button:focus-visible {
+  outline: 1px solid rgba(0, 255, 153, 0.7);
+  outline-offset: 2px;
+}
+
+button.escape-hint {
+  color: rgba(51, 204, 255, 0.78);
+  background: rgba(51, 204, 255, 0.08);
+  border: 1px solid rgba(51, 204, 255, 0.22);
+  border-radius: 6px;
+  min-height: 25px;
+  padding: 2px 7px;
+  font-size: 9px;
+  font-weight: 600;
+}
+
+button.escape-hint:hover {
+  color: @tv_mint;
+  background: rgba(0, 255, 153, 0.07);
+  border-color: rgba(0, 255, 153, 0.28);
+}
+
+switch.tv-power-switch {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 11px;
+  min-width: 38px;
+  min-height: 20px;
+  padding: 1px;
+}
+
+switch.tv-power-switch:checked {
+  background: rgba(0, 255, 153, 0.34);
+  border-color: rgba(0, 255, 153, 0.65);
+}
+
+switch.tv-power-switch slider {
+  background: #ffffff;
+  border-radius: 50%;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 1px;
+}
+
+separator {
+  min-height: 1px;
+  background: rgba(51, 204, 255, 0.15);
+}
+
+.status-card {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(154, 169, 181, 0.22);
+  border-radius: 10px;
+  padding: 11px 12px;
+}
+
+.status-card.connected {
+  background: rgba(0, 255, 153, 0.055);
+  border-color: rgba(0, 255, 153, 0.30);
+}
+
+.status-card.busy {
+  background: rgba(255, 204, 102, 0.065);
+  border-color: rgba(255, 204, 102, 0.35);
+}
+
+.status-card.error {
+  background: rgba(255, 102, 102, 0.075);
+  border-color: rgba(255, 102, 102, 0.35);
+}
+
+.status-badge {
+  font-size: 13px;
+  font-weight: 700;
+  color: @tv_text;
+}
+
+.status-badge.off {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.status-badge.connected {
+  color: @tv_mint;
+}
+
+.status-badge.busy {
+  color: @tv_amber;
+}
+
+.status-badge.error {
+  color: @tv_red;
+}
+
+.meta-key {
+  color: @tv_muted;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.meta-val {
+  color: @tv_text;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.meta-val.cyan {
+  color: @tv_cyan;
+}
+
+.meta-val.mint {
+  color: @tv_mint;
+}
+
+.meta-val.amber {
+  color: @tv_amber;
+}
+
+.meta-val.red {
+  color: @tv_red;
+}
+
+.section-icon {
+  color: @tv_cyan;
+  font-size: 15px;
+  font-weight: 400;
+}
+
+.section-title {
+  color: @tv_text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.section-meta {
+  color: @tv_muted;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.torrent-row {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(51, 204, 255, 0.16);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+
+.row-title {
+  color: @tv_text;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.row-detail {
+  color: @tv_muted;
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.row-detail.mint {
+  color: rgba(0, 255, 153, 0.90);
+}
+
+progressbar.tv-progress trough {
+  background: rgba(255, 255, 255, 0.10);
+  border-radius: 4px;
+  min-height: 5px;
+}
+
+progressbar.tv-progress progress {
+  background-image: linear-gradient(90deg, @tv_cyan, @tv_mint);
+  border-radius: 4px;
+  min-height: 5px;
+}
+
+button.action-pill {
+  color: @tv_cyan;
+  background: rgba(51, 204, 255, 0.09);
+  border: 1px solid rgba(51, 204, 255, 0.28);
+  border-radius: 8px;
+  padding: 5px 10px;
+  min-height: 28px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.action-pill:hover {
+  color: @tv_mint;
+  background: rgba(0, 255, 153, 0.13);
+  border-color: rgba(0, 255, 153, 0.50);
+}
+
+button.primary-start {
+  color: @tv_mint;
+  background: rgba(0, 255, 153, 0.12);
+  border: 1px solid rgba(0, 255, 153, 0.44);
+  border-radius: 8px;
+  padding: 7px 12px;
+  min-height: 34px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+button.primary-start:hover {
+  color: @tv_text;
+  background: rgba(0, 255, 153, 0.24);
+  border-color: rgba(0, 255, 153, 0.78);
+}
+
+button.shutdown-btn {
+  color: @tv_red;
+  background: rgba(255, 102, 102, 0.09);
+  border: 1px solid rgba(255, 102, 102, 0.34);
+  border-radius: 8px;
+  padding: 5px 10px;
+  min-height: 28px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+button.shutdown-btn:hover {
+  color: @tv_text;
+  background: rgba(255, 102, 102, 0.24);
+  border-color: rgba(255, 102, 102, 0.74);
+}
+
+.check-banner {
+  border-radius: 8px;
+  font-size: 11px;
+  padding: 8px 10px;
+}
+
+.check-banner.ok {
+  color: @tv_mint;
+  background: rgba(0, 255, 153, 0.08);
+  border: 1px solid rgba(0, 255, 153, 0.30);
+}
+
+.check-banner.fail {
+  color: @tv_red;
+  background: rgba(255, 102, 102, 0.09);
+  border: 1px solid rgba(255, 102, 102, 0.28);
+}
+
+.empty-state {
+  color: @tv_muted;
+  font-size: 11px;
+  font-weight: 400;
+  padding: 2px 2px;
+}
+
+.tv-footer {
+  color: rgba(255, 255, 255, 0.44);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+button:disabled,
+switch:disabled {
+  opacity: 0.45;
+}
+
+tooltip {
+  color: @tv_text;
+  background: rgba(17, 17, 27, 0.96);
+  border: 1px solid rgba(51, 204, 255, 0.3);
+  border-radius: 7px;
+}

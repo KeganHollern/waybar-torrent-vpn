@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Torrent VPN
+GenericName=Proton VPN BitTorrent Client
+Comment=Native GTK 4 torrent client routed exclusively through Proton VPN
+Exec=waybar-torrent-app %U
+Icon=waybar-torrent
+Type=Application
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.waybar.TorrentApp
+Categories=Network;P2P;FileTransfer;
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;
+Keywords=torrent;magnet;qbittorrent;protonvpn;vpn;p2p;

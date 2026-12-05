@@ -1,0 +1,11 @@
+[Unit]
+Description=Waybar Torrent VPN control panel
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.waybar.TorrentPanel
+ExecStart=%h/.local/bin/waybar-torrent-panel --gapplication-service
+Restart=on-failure
+RestartSec=2

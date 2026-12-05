@@ -1,0 +1,61 @@
+/* ===== Waybar Torrent VPN module =====
+ * Append to ~/.config/waybar/style.css.
+ *
+ * Icon url() paths are relative to ~/.config/waybar/style.css, so copy
+ * icons/torrent-*.svg to ~/.config/waybar/icons/.
+ */
+
+#custom-torrent {
+    min-width: 18px;
+    min-height: 18px;
+    padding: 2px 7px;
+    margin: 0;
+    color: transparent;
+    background-color: transparent;
+    background-image: url("icons/torrent-off.svg");
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 18px 18px;
+    opacity: 0.65;
+    transition: opacity 0.15s ease, color 0.15s ease, text-shadow 0.15s ease;
+}
+
+#custom-torrent.off:hover {
+    opacity: 0.9;
+}
+
+#custom-torrent.on {
+    background-image: url("icons/torrent-on.svg");
+    opacity: 1;
+}
+
+#custom-torrent.on:hover {
+    background-image: url("icons/torrent-active.svg");
+    opacity: 1;
+}
+
+#custom-torrent.active {
+    background-image: url("icons/torrent-active.svg");
+    background-position: 7px center;
+    padding: 2px 8px 2px 29px;
+    color: #00ff99;
+    text-shadow: 0 0 6px rgba(0, 255, 153, 0.45);
+    opacity: 1;
+}
+
+#custom-torrent.starting,
+#custom-torrent.stopping {
+    background-image: url("icons/torrent-starting.svg");
+    background-position: 7px center;
+    padding: 2px 8px 2px 29px;
+    color: #ffcc66;
+    opacity: 1;
+}
+
+#custom-torrent.error {
+    background-image: url("icons/torrent-error.svg");
+    background-position: 7px center;
+    padding: 2px 8px 2px 29px;
+    color: #ff6666;
+    opacity: 0.92;
+}

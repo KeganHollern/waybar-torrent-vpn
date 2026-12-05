@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/torrent-vpn"
+STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/torrent-vpn"
+COMPOSE_FILE="${CONFIG_DIR}/compose.yaml"
+ENV_FILE="${CONFIG_DIR}/.env"
+SECRET_FILE="${CONFIG_DIR}/secrets/wireguard_private_key"
+TMP_STATE_DIR="${STATE_DIR}/gluetun-tmp"
+DOWNLOADS_DIR="${TORRENT_VPN_DOWNLOADS_DIR:-$HOME/Downloads/Torrents}"
+WEBUI_URL="http://127.0.0.1:8080"
+
+run_docker() {
+    if [[ -w /var/run/docker.sock ]]; then
+        docker "$@"
+        return $?
+    fi
+    local cmd=""
+    local arg
+    for arg in docker "$@"; do
+        cmd+="$(printf '%q ' "$arg")"
+    done
+    newgrp docker <<EOF
+$cmd
+EOF
+}
+
+compose() {
+    if [[ -f "$ENV_FILE" ]]; then
+        run_docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+    else
+        run_docker compose -f "$COMPOSE_FILE" "$@"
+    fi
+}
+
+require_secret() {
+    if [[ ! -f "$SECRET_FILE" ]]; then
+        echo "Error: WireGuard private key not configured yet." >&2
+        echo "Download a Linux WireGuard .conf from account.protonvpn.com (P2P + NAT-PMP enabled)," >&2
+        echo "then run: torrent-vpn import-wg ~/Downloads/<file>.conf" >&2
+        exit 1
+    fi
+    if [[ -d "$SECRET_FILE" ]]; then
+        echo "Error: $SECRET_FILE is a directory instead of a file." >&2
+        exit 1
+    fi
+    local key
+    key="$(tr -d '[:space:]' < "$SECRET_FILE")"
+    if [[ ! "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        echo "Error: $SECRET_FILE does not contain a valid 32-byte base64 WireGuard private key." >&2
+        exit 1
+    fi
+}
+
+cmd_import_wg() {
+    local conf_path="${1:-}"
+    if [[ -z "$conf_path" || ! -f "$conf_path" ]]; then
+        echo "Usage: torrent-vpn import-wg <path-to-proton-wireguard.conf>" >&2
+        exit 1
+    fi
+
+    python3 - "$conf_path" "$SECRET_FILE" "$ENV_FILE" <<'PY'
+import base64
+import os
+import re
+import sys
+
+conf_path, secret_path, env_path = sys.argv[1:4]
+text = open(conf_path, "r", encoding="utf-8", errors="ignore").read()
+
+priv_match = re.search(r"^\s*PrivateKey\s*=\s*([^\s#;]+)", text, re.MULTILINE)
+if not priv_match:
+    sys.exit("Error: No PrivateKey line found in WireGuard config.")
+
+priv_key = priv_match.group(1).strip()
+try:
+    raw = base64.b64decode(priv_key, validate=True)
+except Exception:
+    sys.exit("Error: PrivateKey is not valid base64.")
+if len(raw) != 32:
+    sys.exit(f"Error: PrivateKey decoded to {len(raw)} bytes (expected 32).")
+
+os.makedirs(os.path.dirname(secret_path), mode=0o700, exist_ok=True)
+fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(priv_key + "\n")
+os.chmod(secret_path, 0o600)
+
+addr_match = re.search(r"^\s*Address\s*=\s*([^\n#;]+)", text, re.MULTILINE)
+if addr_match:
+    # Keep IPv4 CIDR(s) only (IPv6 is intentionally disabled in the VPN namespace)
+    addrs = [a.strip() for a in addr_match.group(1).split(",") if a.strip() and ":" not in a]
+    if addrs:
+        wg_addr = ",".join(addrs)
+        os.makedirs(os.path.dirname(env_path), mode=0o700, exist_ok=True)
+        lines = []
+        if os.path.isfile(env_path):
+            lines = open(env_path, "r", encoding="utf-8").read().splitlines()
+        replaced = False
+        for i, line in enumerate(lines):
+            if line.startswith("WIREGUARD_ADDRESSES="):
+                lines[i] = f"WIREGUARD_ADDRESSES={wg_addr}"
+                replaced = True
+                break
+        if not replaced:
+            lines.append(f"WIREGUARD_ADDRESSES={wg_addr}")
+        fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines).rstrip("\n") + "\n")
+        os.chmod(env_path, 0o600)
+        print(f"Updated WIREGUARD_ADDRESSES={wg_addr} in {env_path}")
+
+print(f"Saved WireGuard private key to {secret_path} (mode 0600).")
+PY
+    echo "Tip: You can now remove the original downloaded .conf file if you no longer need it."
+}
+
+cmd_country() {
+    if [[ $# -eq 0 ]]; then
+        if [[ -f "$ENV_FILE" ]]; then
+            grep -E '^SERVER_COUNTRIES=' "$ENV_FILE" || echo "SERVER_COUNTRIES=United States"
+        else
+            echo "SERVER_COUNTRIES=United States"
+        fi
+        return 0
+    fi
+    local new_country="$*"
+    python3 - "$ENV_FILE" "$new_country" <<'PY'
+import os, sys
+env_path, country = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(env_path), mode=0o700, exist_ok=True)
+lines = open(env_path, "r", encoding="utf-8").read().splitlines() if os.path.isfile(env_path) else []
+replaced = False
+for i, line in enumerate(lines):
+    if line.startswith("SERVER_COUNTRIES="):
+        lines[i] = f"SERVER_COUNTRIES={country}"
+        replaced = True
+        break
+if not replaced:
+    lines.append(f"SERVER_COUNTRIES={country}")
+fd = os.open(env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines).rstrip("\n") + "\n")
+os.chmod(env_path, 0o600)
+PY
+    echo "Set SERVER_COUNTRIES=${new_country}"
+    echo "Restart with 'torrent-vpn down && torrent-vpn up' to apply."
+}
+
+cmd_up() {
+    local open_browser=0
+    if [[ "${1:-}" == "--open" ]]; then
+        open_browser=1
+    fi
+    require_secret
+    mkdir -p "$TMP_STATE_DIR" "$DOWNLOADS_DIR"
+    rm -f "${TMP_STATE_DIR}/ip" "${TMP_STATE_DIR}/forwarded_port"
+
+    echo "Starting isolated Proton VPN + qBittorrent stack..."
+    compose up -d
+
+    echo "Waiting for qBittorrent Web UI on ${WEBUI_URL}..."
+    local ready=0
+    for _ in $(seq 1 30); do
+        if curl -fsS -o /dev/null --max-time 2 "${WEBUI_URL}" 2>/dev/null; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+
+    local vpn_ip="unknown"
+    local fwd_port="pending"
+    [[ -f "${TMP_STATE_DIR}/ip" ]] && vpn_ip="$(tr -d '[:space:]' < "${TMP_STATE_DIR}/ip")"
+    for _ in $(seq 1 10); do
+        if [[ -f "${TMP_STATE_DIR}/forwarded_port" ]]; then
+            local p
+            p="$(tr -d '[:space:]' < "${TMP_STATE_DIR}/forwarded_port")"
+            if [[ "$p" =~ ^[0-9]+$ && "$p" != "0" ]]; then
+                fwd_port="$p"
+                break
+            fi
+        fi
+        sleep 1
+    done
+
+    echo ""
+    echo "Web UI:         ${WEBUI_URL}"
+    echo "Downloads dir:  ${DOWNLOADS_DIR}"
+    echo "Proton VPN IP:  ${vpn_ip}"
+    echo "Forwarded port: ${fwd_port}"
+
+    local temp_pw
+    temp_pw="$(compose logs qbittorrent 2>/dev/null | grep -E 'temporary password' | tail -n 1 || true)"
+    if [[ -n "$temp_pw" ]]; then
+        echo ""
+        echo "First-run credentials from qBittorrent logs (username: admin):"
+        echo "  $temp_pw"
+        echo "Change the password in Web UI -> Tools -> Options -> Web UI."
+    fi
+
+    if [[ "$ready" -ne 1 ]]; then
+        echo ""
+        echo "Warning: Web UI did not respond within 30s. Run 'torrent-vpn logs' to inspect." >&2
+        exit 1
+    fi
+
+    if [[ "$open_browser" -eq 1 ]]; then
+        xdg-open "$WEBUI_URL" >/dev/null 2>&1 &
+    fi
+    /usr/bin/gapplication action org.waybar.TorrentPanel refresh >/dev/null 2>&1 || true
+}
+
+cmd_down() {
+    echo "Stopping Proton VPN + qBittorrent stack..."
+    compose down
+    rm -f "${TMP_STATE_DIR}/ip" "${TMP_STATE_DIR}/forwarded_port"
+    /usr/bin/gapplication action org.waybar.TorrentPanel refresh >/dev/null 2>&1 || true
+}
+
+cmd_status() {
+    compose ps
+    echo ""
+    local vpn_ip="(not running)"
+    local fwd_port="(none)"
+    [[ -f "${TMP_STATE_DIR}/ip" ]] && vpn_ip="$(tr -d '[:space:]' < "${TMP_STATE_DIR}/ip")"
+    [[ -f "${TMP_STATE_DIR}/forwarded_port" ]] && fwd_port="$(tr -d '[:space:]' < "${TMP_STATE_DIR}/forwarded_port")"
+    echo "Gluetun VPN IP file: ${vpn_ip}"
+    echo "Forwarded port file: ${fwd_port}"
+    if run_docker ps --format '{{.Names}}' | grep -qx 'torrent-vpn-qbittorrent'; then
+        local prefs
+        prefs="$(run_docker exec torrent-vpn-qbittorrent curl -fsS http://127.0.0.1:8080/api/v2/app/preferences 2>/dev/null || true)"
+        if [[ -n "$prefs" ]]; then
+            python3 - "$prefs" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print(f"qBittorrent iface:   {d.get('current_network_interface')} ({d.get('current_interface_name')})")
+print(f"qBittorrent port:    {d.get('listen_port')} (upnp={d.get('upnp')}, lsd={d.get('lsd')})")
+PY
+        fi
+    fi
+}
+
+cmd_check() {
+    local failures=0
+    pass() { printf '[PASS] %s\n' "$1"; }
+    fail() { printf '[FAIL] %s\n' "$1"; failures=$((failures + 1)); }
+
+    if ! run_docker ps --format '{{.Names}}' | grep -qx 'torrent-vpn-qbittorrent'; then
+        echo "Stack is not running. Start it with: torrent-vpn up" >&2
+        exit 1
+    fi
+
+    local host_ip vpn_ip
+    host_ip="$(curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+    vpn_ip="$(run_docker exec torrent-vpn-qbittorrent curl -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+    if [[ -n "$host_ip" && -n "$vpn_ip" && "$host_ip" != "$vpn_ip" ]]; then
+        pass "Traffic split verified: host IP (${host_ip}) != qBittorrent VPN IP (${vpn_ip})"
+    else
+        fail "IP check failed: host='${host_ip}' container='${vpn_ip}'"
+    fi
+
+    local host_default_dev
+    host_default_dev="$(ip route show default | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    if [[ -n "$host_default_dev" && "$host_default_dev" != tun* && "$host_default_dev" != wg* ]]; then
+        pass "Host default route untouched (dev ${host_default_dev})"
+    else
+        fail "Unexpected host default route dev: ${host_default_dev:-none}"
+    fi
+
+    local c_route_test
+    c_route_test="$(run_docker exec torrent-vpn-qbittorrent ip route get 1.1.1.1 2>/dev/null || true)"
+    if echo "$c_route_test" | grep -q 'dev tun0'; then
+        pass "Container kernel route to 1.1.1.1 uses tun0"
+    else
+        fail "Container route to 1.1.1.1 does not use tun0: ${c_route_test}"
+    fi
+
+    local fw_policy
+    fw_policy="$(run_docker exec torrent-vpn-gluetun iptables -S OUTPUT 2>/dev/null | head -n 1 || true)"
+    if [[ "$fw_policy" == "-P OUTPUT DROP" ]]; then
+        pass "Gluetun firewall default OUTPUT policy is DROP (kill switch active)"
+    else
+        fail "Unexpected Gluetun iptables OUTPUT policy: ${fw_policy}"
+    fi
+
+    local ipv6_disabled
+    ipv6_disabled="$(run_docker exec torrent-vpn-qbittorrent cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true)"
+    if [[ "$ipv6_disabled" == "1" ]]; then
+        pass "IPv6 disabled inside torrent network namespace"
+    else
+        fail "IPv6 not disabled inside torrent network namespace (${ipv6_disabled})"
+    fi
+
+    local resolv
+    resolv="$(run_docker exec torrent-vpn-qbittorrent grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
+    if [[ "$resolv" == "127.0.0.1 " ]]; then
+        pass "Container DNS strictly bound to Gluetun DoT server (127.0.0.1)"
+    else
+        fail "Unexpected container nameservers: ${resolv}"
+    fi
+
+    local prefs fwd_port
+    prefs="$(run_docker exec torrent-vpn-qbittorrent curl -fsS http://127.0.0.1:8080/api/v2/app/preferences 2>/dev/null || true)"
+    fwd_port="$(cat "${TMP_STATE_DIR}/forwarded_port" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "$prefs" ]]; then
+        if python3 - "$prefs" "$fwd_port" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+fwd = sys.argv[2]
+ok = True
+if d.get("current_network_interface") != "tun0":
+    print(f"Interface mismatch: {d.get('current_network_interface')}")
+    ok = False
+if d.get("upnp") is not False:
+    print(f"UPnP is enabled: {d.get('upnp')}")
+    ok = False
+if d.get("lsd") is not False:
+    print(f"LSD is enabled: {d.get('lsd')}")
+    ok = False
+if fwd.isdigit() and int(fwd) > 0 and str(d.get("listen_port")) != fwd:
+    print(f"Listen port {d.get('listen_port')} != forwarded port {fwd}")
+    ok = False
+sys.exit(0 if ok else 1)
+PY
+        then
+            pass "qBittorrent locked to tun0, UPnP/LSD disabled, port synced (${fwd_port:-pending})"
+        else
+            fail "qBittorrent safety/port check failed"
+        fi
+    else
+        fail "Could not query qBittorrent Web API inside container"
+    fi
+
+    local listen_check
+    listen_check="$(ss -H -tln 'sport = :8080' 2>/dev/null || true)"
+    if echo "$listen_check" | grep -q '127\.0\.0\.1:8080' && ! echo "$listen_check" | grep -qE '0\.0\.0\.0:8080|\*:8080|\[::\]:8080'; then
+        pass "Web UI port 8080 bound strictly to 127.0.0.1"
+    else
+        fail "Web UI port 8080 binding check failed: ${listen_check}"
+    fi
+
+    echo ""
+    if [[ "$failures" -eq 0 ]]; then
+        echo "ALL CHECKS PASSED."
+    else
+        echo "${failures} CHECK(S) FAILED." >&2
+        exit 1
+    fi
+}
+
+cmd_killswitch_test() {
+    if ! run_docker ps --format '{{.Names}}' | grep -qx 'torrent-vpn-gluetun'; then
+        echo "Stack is not running. Start it with: torrent-vpn up" >&2
+        exit 1
+    fi
+    echo "Simulating VPN tunnel drop (bringing tun0 down inside gluetun)..."
+    run_docker exec torrent-vpn-gluetun ip link set tun0 down
+    echo "Testing outbound IP + DNS connectivity from qBittorrent container (must FAIL)..."
+    if run_docker exec torrent-vpn-qbittorrent curl -fsS --max-time 4 https://1.1.1.1 >/dev/null 2>&1; then
+        echo "[FAIL] LEAK DETECTED: Container reached 1.1.1.1 with tun0 down!" >&2
+        exit 1
+    fi
+    if run_docker exec torrent-vpn-qbittorrent curl -fsS --max-time 4 https://api.ipify.org >/dev/null 2>&1; then
+        echo "[FAIL] LEAK DETECTED: Container reached api.ipify.org with tun0 down!" >&2
+        exit 1
+    fi
+    echo "[PASS] Kill switch verified: zero outbound IP or DNS connectivity when tun0 is down."
+    echo "Waiting for Gluetun healthcheck to recreate the VPN tunnel (up to 40s)..."
+    local recovered=0
+    for _ in $(seq 1 20); do
+        if run_docker exec torrent-vpn-qbittorrent ip route get 1.1.1.1 2>/dev/null | grep -q 'dev tun0'; then
+            if run_docker exec torrent-vpn-qbittorrent curl -fsS --max-time 4 https://api.ipify.org >/dev/null 2>&1; then
+                recovered=1
+                break
+            fi
+        fi
+        sleep 2
+    done
+    if [[ "$recovered" -eq 1 ]]; then
+        echo "[PASS] VPN tunnel recovered automatically and traffic flows through tun0."
+    else
+        echo "Tunnel did not recover within 40s. Run 'torrent-vpn down && torrent-vpn up' to restart." >&2
+        exit 1
+    fi
+}
+
+cmd_open() {
+    local app_bin
+    app_bin="$(command -v waybar-torrent-app || echo "$HOME/.local/bin/waybar-torrent-app")"
+    "$app_bin" "$@" >/dev/null 2>&1 &
+}
+
+cmd_logs() {
+    compose logs -f --tail=100 "$@"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: torrent-vpn <command>
+
+Commands:
+  import-wg <file.conf>   Import PrivateKey (and IPv4 Address) from a Proton VPN WireGuard .conf
+  country [countries]     Show or set Proton VPN SERVER_COUNTRIES (default: United States)
+  up [--open]             Start Proton VPN + qBittorrent stack on demand
+  down                    Stop and remove containers
+  status                  Show running state, VPN IP, forwarded port, and qBittorrent binding
+  check                   Run full leak, isolation, DNS, IPv6, and port-sync verification
+  killswitch-test         Drop tun0 briefly to verify zero failover to home network
+  open [target...]        Open the native Torrent VPN desktop app (optional magnet: or .torrent)
+  logs [service]          Tail logs (gluetun, qbittorrent, or both)
+EOF
+}
+
+case "${1:-}" in
+    import-wg)       shift; cmd_import_wg "$@" ;;
+    country)         shift; cmd_country "$@" ;;
+    up)              shift; cmd_up "$@" ;;
+    down)            shift; cmd_down "$@" ;;
+    status)          shift; cmd_status "$@" ;;
+    check)           shift; cmd_check "$@" ;;
+    killswitch-test) shift; cmd_killswitch_test "$@" ;;
+    open)            shift; cmd_open "$@" ;;
+    logs)            shift; cmd_logs "$@" ;;
+    -h|--help|"")    usage ;;
+    *)               echo "Unknown command: $1" >&2; usage >&2; exit 1 ;;
+esac

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.waybar.TorrentPanel
+Exec=/bin/sh -c 'exec "$HOME/.local/bin/waybar-torrent-panel" --gapplication-service'
+SystemdService=waybar-torrent-panel.service

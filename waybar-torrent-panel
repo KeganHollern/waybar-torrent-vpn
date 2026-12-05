@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""Themed GTK 4 layer-shell Torrent VPN control panel for Waybar and Hyprland."""
+
+from __future__ import annotations
+
+import ctypes.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+CONFIG_DIR = XDG_CONFIG_HOME / "waybar-torrent-vpn"
+SCRIPT_DIR = Path(__file__).resolve().parent
+for candidate in (CONFIG_DIR, SCRIPT_DIR):
+    if (candidate / "torrent_backend.py").is_file() and str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
+
+from torrent_backend import (  # noqa: E402
+    APP_BIN_PATH,
+    WAYBAR_STATE_PATH,
+    TorrentItem,
+    TorrentPanelState,
+    format_eta,
+    format_speed,
+    format_waybar_payload,
+    poll_state,
+    resolve_popup_position,
+    run_cli,
+    send_notification,
+    shorten_home,
+    signal_waybar,
+    write_waybar_state,
+)
+
+
+def _find_layer_shell_library() -> str | None:
+    for path in (
+        "/usr/lib/libgtk4-layer-shell.so",
+        "/usr/lib/libgtk4-layer-shell.so.0",
+        "/usr/lib64/libgtk4-layer-shell.so",
+        "/usr/lib64/libgtk4-layer-shell.so.0",
+        "/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0",
+        "/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so",
+        "/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0",
+        "/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so",
+    ):
+        if os.path.isfile(path):
+            return path
+    return ctypes.util.find_library("gtk4-layer-shell")
+
+
+# Fast non-GUI modes run without GTK or layer-shell preload.
+if "--waybar" in sys.argv:
+    try:
+        sys.stdout.write(WAYBAR_STATE_PATH.read_text(encoding="utf-8"))
+    except OSError:
+        payload = format_waybar_payload(poll_state())
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    raise SystemExit(0)
+
+if "--check" in sys.argv:
+    state = poll_state()
+    payload = format_waybar_payload(state)
+    print(
+        json.dumps(
+            {
+                "status": state.status,
+                "gluetun_running": state.gluetun_running,
+                "gluetun_health": state.gluetun_health,
+                "qbittorrent_running": state.qbittorrent_running,
+                "vpn_ip": state.vpn_ip,
+                "forwarded_port": state.forwarded_port,
+                "qbit_interface": state.qbit_interface,
+                "qbit_port": state.qbit_port,
+                "dl_speed": state.dl_speed,
+                "up_speed": state.up_speed,
+                "active_count": state.active_count,
+                "total_count": state.total_count,
+                "region": state.region,
+                "waybar": payload,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    raise SystemExit(0)
+
+
+# Layer-shell must be preloaded before PyGObject loads libwayland-client.
+if os.environ.get("WAYBAR_TORRENT_LAYER_SHELL") != "1":
+    library = _find_layer_shell_library()
+    if not library:
+        raise SystemExit("waybar-torrent-panel: missing libgtk4-layer-shell.so")
+    environment = os.environ.copy()
+    preload = environment.get("LD_PRELOAD", "")
+    environment["LD_PRELOAD"] = f"{library}:{preload}" if preload else library
+    environment["WAYBAR_TORRENT_LAYER_SHELL"] = "1"
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], environment)
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell, Pango  # noqa: E402
+
+
+APP_ID = "org.waybar.TorrentPanel"
+NAMESPACE = "waybar-torrent-panel"
+CARD_WIDTH = 390
+FALLBACK_RIGHT_OFFSET = 475
+
+
+def _clear_box(box: Gtk.Box) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
+def _resolve_style_path() -> Path:
+    for candidate in (CONFIG_DIR / "style.css", SCRIPT_DIR / "style.css"):
+        if candidate.is_file():
+            return candidate
+    return CONFIG_DIR / "style.css"
+
+
+def _spawn_detached(cmd: list[str]) -> None:
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        pass
+
+
+class TorrentPanel(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.state = TorrentPanelState(status="off")
+        self.transition = ""  # "" | "starting" | "stopping"
+        self.busy_op = False
+        self.check_busy = False
+        self.check_result: tuple[bool, str] | None = None
+        self.transient_error: str | None = None
+
+        self.window: Gtk.ApplicationWindow | None = None
+        self.session_bus: Gio.DBusConnection | None = None
+        self.keep_alive = False
+        self.stopped = False
+        self.switch_updating = False
+
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._poll_thread: threading.Thread | None = None
+        self._op_lock = threading.Lock()
+
+        # Widgets
+        self.card_frame: Gtk.Box | None = None
+        self.subtitle_label: Gtk.Label | None = None
+        self.power_switch: Gtk.Switch | None = None
+        self.status_card: Gtk.Box | None = None
+        self.status_badge_row: Gtk.Box | None = None
+        self.status_spinner: Gtk.Spinner | None = None
+        self.status_badge: Gtk.Label | None = None
+        self.meta_box: Gtk.Box | None = None
+        self.start_btn: Gtk.Button | None = None
+        self.running_actions_box: Gtk.Box | None = None
+        self.open_webui_btn: Gtk.Button | None = None
+        self.downloads_btn: Gtk.Button | None = None
+        self.check_btn: Gtk.Button | None = None
+        self.shutdown_btn: Gtk.Button | None = None
+        self.check_banner: Gtk.Label | None = None
+        self.torrents_sep: Gtk.Separator | None = None
+        self.torrents_section: Gtk.Box | None = None
+        self.torrents_meta: Gtk.Label | None = None
+        self.torrents_list: Gtk.Box | None = None
+        self.footer_label: Gtk.Label | None = None
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+
+        provider = Gtk.CssProvider()
+        style_path = _resolve_style_path()
+        try:
+            provider.load_from_path(str(style_path))
+        except GLib.Error as error:
+            print(f"waybar-torrent-panel: could not load {style_path}: {error}", file=sys.stderr)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        for name, callback in (
+            ("toggle", self.toggle),
+            ("close", self.dismiss),
+            ("refresh", self.action_refresh),
+            ("toggle-power", self.action_toggle_power),
+            ("open-app", self.action_open_app),
+            ("open-webui", self.action_open_app),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+
+        Gio.bus_get(Gio.BusType.SESSION, None, self.session_bus_ready)
+
+        if self.get_flags() & Gio.ApplicationFlags.IS_SERVICE:
+            self.keep_alive = True
+            self.hold()
+
+        self.window = self.build_window()
+        self._start_poller()
+        self.render()
+
+    def session_bus_ready(self, _source, result) -> None:
+        try:
+            self.session_bus = Gio.bus_get_finish(result)
+            self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+            if self.visible():
+                self.suppress_notifications()
+        except GLib.Error:
+            pass
+
+    def do_command_line(self, command_line) -> int:
+        arguments = command_line.get_arguments()[1:]
+        if arguments:
+            command_line.printerr_literal(
+                "Usage: waybar-torrent-panel [--gapplication-service | --check | --waybar]\n"
+            )
+            return 2
+        self.activate()
+        return 0
+
+    def visible(self) -> bool:
+        return self.window is not None and self.window.get_visible()
+
+    def toggle(self, *_args) -> None:
+        self.activate()
+
+    def action_refresh(self, *_args) -> None:
+        self._wake_event.set()
+
+    def action_toggle_power(self, *_args) -> None:
+        if self.busy_op:
+            return
+        if self.state.status in ("on", "active", "error", "starting"):
+            self._begin_shutdown(notify=True)
+        else:
+            self._begin_start(notify=True)
+
+    def action_open_app(self, *_args) -> None:
+        _spawn_detached([str(APP_BIN_PATH)])
+        self.dismiss()
+
+    def _reposition_card(self) -> None:
+        if self.card_frame is None:
+            return
+        margin_start, margin_top = resolve_popup_position(CARD_WIDTH, FALLBACK_RIGHT_OFFSET)
+        self.card_frame.set_margin_start(margin_start)
+        self.card_frame.set_margin_top(margin_top)
+
+    def do_activate(self) -> None:
+        if self.visible():
+            self.dismiss()
+            return
+        self.transient_error = None
+        self._wake_event.set()
+        self.render()
+        self._reposition_card()
+        assert self.window is not None
+        self.window.present()
+        self.window.add_tick_callback(self.after_first_frame)
+
+    def after_first_frame(self, *_args) -> bool:
+        GLib.idle_add(self.suppress_if_visible)
+        return GLib.SOURCE_REMOVE
+
+    # ---- Background polling ----
+
+    def _poll_interval(self) -> float:
+        if self.transition:
+            return 1.5
+        if self.visible():
+            return 2.0
+        if self.state.status == "active":
+            return 2.5
+        if self.state.status in ("on", "error", "starting"):
+            return 5.0
+        return 12.0
+
+    def _start_poller(self) -> None:
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            snap = poll_state(transition=self.transition, max_torrents=4)
+            payload = format_waybar_payload(snap)
+            if write_waybar_state(payload):
+                signal_waybar()
+            GLib.idle_add(self._apply_state, snap)
+            self._wake_event.wait(timeout=self._poll_interval())
+            self._wake_event.clear()
+
+    def _apply_state(self, snap: TorrentPanelState) -> bool:
+        self.state = snap
+        self.render()
+        return GLib.SOURCE_REMOVE
+
+    def _publish_transition(self, transition: str) -> None:
+        self.transition = transition
+        snap = poll_state(transition=transition)
+        self.state = snap
+        if write_waybar_state(format_waybar_payload(snap)):
+            signal_waybar()
+        self.render()
+
+    # ---- Start / Shut down / Leak check ----
+
+    def _begin_start(self, *, notify: bool = False) -> None:
+        if self.busy_op:
+            return
+        if not self.state.key_configured:
+            self.transient_error = "Proton WireGuard key missing. Run 'torrent-vpn import-wg <file.conf>'."
+            self.render()
+            return
+        self.busy_op = True
+        self.transient_error = None
+        self.check_result = None
+        self._publish_transition("starting")
+
+        def worker() -> None:
+            with self._op_lock:
+                ok, output = run_cli("up", timeout=90.0)
+            GLib.idle_add(self._finish_power_op, "start", ok, output, notify)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _begin_shutdown(self, *, notify: bool = False) -> None:
+        if self.busy_op:
+            return
+        self.busy_op = True
+        self.transient_error = None
+        self.check_result = None
+        self._publish_transition("stopping")
+
+        def worker() -> None:
+            with self._op_lock:
+                ok, output = run_cli("down", timeout=45.0)
+            GLib.idle_add(self._finish_power_op, "stop", ok, output, notify)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_power_op(self, kind: str, ok: bool, output: str, notify: bool) -> bool:
+        self.busy_op = False
+        self.transition = ""
+        if not ok:
+            last_line = next((ln.strip() for ln in reversed(output.splitlines()) if ln.strip()), "Command failed")
+            self.transient_error = last_line
+            if notify:
+                send_notification("Torrent VPN error", last_line, urgency="critical")
+        else:
+            self.transient_error = None
+            if notify:
+                if kind == "start":
+                    snap = poll_state()
+                    detail = f"Proton VPN {snap.vpn_ip or 'connected'} · port {snap.forwarded_port or 'pending'}"
+                    send_notification("Torrent VPN started", detail)
+                else:
+                    send_notification("Torrent VPN shut down", "Containers stopped. VPN powered off.")
+        self._wake_event.set()
+        self.render()
+        return GLib.SOURCE_REMOVE
+
+    def _begin_leak_check(self) -> None:
+        if self.check_busy or self.busy_op:
+            return
+        self.check_busy = True
+        self.check_result = None
+        self.transient_error = None
+        self.render()
+
+        def worker() -> None:
+            ok, output = run_cli("check", timeout=25.0)
+            passed = sum(1 for ln in output.splitlines() if ln.startswith("[PASS]"))
+            failed = sum(1 for ln in output.splitlines() if ln.startswith("[FAIL]"))
+            if ok:
+                summary = f"Leak check passed ({passed}/{passed}): VPN isolated, kill switch DROP, tun0 locked."
+            else:
+                first_fail = next(
+                    (ln.replace("[FAIL]", "").strip() for ln in output.splitlines() if ln.startswith("[FAIL]")),
+                    "Verification failed.",
+                )
+                summary = f"Check failed ({failed} issue): {first_fail}"
+            GLib.idle_add(self._finish_leak_check, ok, summary)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_leak_check(self, ok: bool, summary: str) -> bool:
+        self.check_busy = False
+        self.check_result = (ok, summary)
+        self.render()
+        return GLib.SOURCE_REMOVE
+
+    # ---- Window Layout ----
+
+    def build_window(self) -> Gtk.ApplicationWindow:
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_name("tv-overlay")
+        window.set_title("Torrent VPN")
+
+        if Gtk4LayerShell.is_supported():
+            Gtk4LayerShell.init_for_window(window)
+            Gtk4LayerShell.set_namespace(window, NAMESPACE)
+            Gtk4LayerShell.set_layer(window, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_exclusive_zone(window, 0)
+            Gtk4LayerShell.set_keyboard_mode(window, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            for edge in (
+                Gtk4LayerShell.Edge.TOP,
+                Gtk4LayerShell.Edge.RIGHT,
+                Gtk4LayerShell.Edge.BOTTOM,
+                Gtk4LayerShell.Edge.LEFT,
+            ):
+                Gtk4LayerShell.set_anchor(window, edge, True)
+
+        overlay = Gtk.Overlay()
+        backdrop = Gtk.Box()
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
+        outside_click = Gtk.GestureClick()
+        outside_click.connect("pressed", self.dismiss)
+        backdrop.add_controller(outside_click)
+        overlay.set_child(backdrop)
+
+        frame = Gtk.Box()
+        frame.set_name("tv-card-frame")
+        frame.set_halign(Gtk.Align.START)
+        frame.set_valign(Gtk.Align.START)
+        frame.set_margin_top(8)
+        frame.set_margin_start(1900)
+        frame.set_margin_end(14)
+        frame.set_margin_bottom(14)
+        frame.set_size_request(CARD_WIDTH, -1)
+        self.card_frame = frame
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.set_name("tv-card")
+        card.set_hexpand(True)
+        frame.append(card)
+        overlay.add_overlay(frame)
+
+        # Header
+        header = Gtk.Box(spacing=10)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title_box.set_hexpand(True)
+        title = Gtk.Label(label="Torrent VPN", xalign=0)
+        title.add_css_class("tv-title")
+        self.subtitle_label = Gtk.Label(label="Powered off", xalign=0)
+        self.subtitle_label.add_css_class("tv-subtitle")
+        self.subtitle_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.subtitle_label.set_max_width_chars(32)
+        title_box.append(title)
+        title_box.append(self.subtitle_label)
+        header.append(title_box)
+
+        self.power_switch = Gtk.Switch()
+        self.power_switch.set_valign(Gtk.Align.CENTER)
+        self.power_switch.add_css_class("tv-power-switch")
+        self.power_switch.set_tooltip_text("Start or shut down Proton VPN + qBittorrent")
+        self.power_switch.connect("state-set", self.on_power_switch_toggled)
+        header.append(self.power_switch)
+
+        close = Gtk.Button(label="ESC")
+        close.set_valign(Gtk.Align.CENTER)
+        close.add_css_class("escape-hint")
+        close.set_tooltip_text("Close Torrent VPN panel")
+        close.connect("clicked", self.dismiss)
+        header.append(close)
+        card.append(header)
+
+        # Status card
+        self.status_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        self.status_card.add_css_class("status-card")
+
+        self.status_badge_row = Gtk.Box(spacing=8)
+        self.status_spinner = Gtk.Spinner()
+        self.status_spinner.set_visible(False)
+        self.status_badge = Gtk.Label(label="Powered off", xalign=0)
+        self.status_badge.add_css_class("status-badge")
+        self.status_badge.set_hexpand(True)
+        self.status_badge_row.append(self.status_spinner)
+        self.status_badge_row.append(self.status_badge)
+        self.status_card.append(self.status_badge_row)
+
+        self.meta_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.status_card.append(self.meta_box)
+        card.append(self.status_card)
+
+        # Start button (shown when OFF)
+        self.start_btn = Gtk.Button(label="󰐥  Start Proton VPN + qBittorrent")
+        self.start_btn.add_css_class("primary-start")
+        self.start_btn.set_tooltip_text("Start isolated Proton VPN WireGuard tunnel and qBittorrent")
+        self.start_btn.connect("clicked", lambda _b: self._begin_start(notify=False))
+        card.append(self.start_btn)
+
+        # Running actions (shown when ON / ACTIVE / ERROR)
+        self.running_actions_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        row1 = Gtk.Box(spacing=8)
+        row1.set_homogeneous(True)
+        self.open_webui_btn = Gtk.Button(label="󰇚  Open Torrent App")
+        self.open_webui_btn.add_css_class("action-pill")
+        self.open_webui_btn.set_tooltip_text("Open the native GTK 4 Torrent VPN desktop app")
+        self.open_webui_btn.connect("clicked", self.on_open_app_clicked)
+        row1.append(self.open_webui_btn)
+
+        self.downloads_btn = Gtk.Button(label="󰉋  Downloads")
+        self.downloads_btn.add_css_class("action-pill")
+        self.downloads_btn.set_tooltip_text("Open downloads folder")
+        self.downloads_btn.connect("clicked", self.on_open_downloads_clicked)
+        row1.append(self.downloads_btn)
+        self.running_actions_box.append(row1)
+
+        row2 = Gtk.Box(spacing=8)
+        row2.set_homogeneous(True)
+        self.check_btn = Gtk.Button(label="󰒃  Check Leaks")
+        self.check_btn.add_css_class("action-pill")
+        self.check_btn.set_tooltip_text("Verify VPN IP split, kill switch, DNS, and port sync")
+        self.check_btn.connect("clicked", lambda _b: self._begin_leak_check())
+        row2.append(self.check_btn)
+
+        self.shutdown_btn = Gtk.Button(label="󰐥  Shut Down")
+        self.shutdown_btn.add_css_class("shutdown-btn")
+        self.shutdown_btn.set_tooltip_text("Stop and remove Proton VPN and qBittorrent containers")
+        self.shutdown_btn.connect("clicked", lambda _b: self._begin_shutdown(notify=False))
+        row2.append(self.shutdown_btn)
+        self.running_actions_box.append(row2)
+        card.append(self.running_actions_box)
+
+        # Inline banner (leak check result or transient error)
+        self.check_banner = Gtk.Label(xalign=0)
+        self.check_banner.add_css_class("check-banner")
+        self.check_banner.set_wrap(True)
+        self.check_banner.set_max_width_chars(44)
+        self.check_banner.set_visible(False)
+        card.append(self.check_banner)
+
+        # Active/recent torrents section (visible when running)
+        self.torrents_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        card.append(self.torrents_sep)
+
+        self.torrents_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        t_head = Gtk.Box(spacing=8)
+        t_icon = Gtk.Label(label="󰇚")
+        t_icon.add_css_class("section-icon")
+        t_title = Gtk.Label(label="Torrents", xalign=0)
+        t_title.add_css_class("section-title")
+        t_title.set_hexpand(True)
+        self.torrents_meta = Gtk.Label(label="", xalign=1)
+        self.torrents_meta.add_css_class("section-meta")
+        t_head.append(t_icon)
+        t_head.append(t_title)
+        t_head.append(self.torrents_meta)
+        self.torrents_section.append(t_head)
+
+        self.torrents_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.torrents_section.append(self.torrents_list)
+        card.append(self.torrents_section)
+
+        # Footer
+        self.footer_label = Gtk.Label(
+            label="Native GTK 4 app · Kill switch OUTPUT DROP · Right-click to toggle",
+            xalign=0,
+        )
+        self.footer_label.add_css_class("tv-footer")
+        self.footer_label.set_ellipsize(Pango.EllipsizeMode.END)
+        card.append(self.footer_label)
+
+        key_controller = Gtk.EventControllerKey()
+        key_controller.connect("key-pressed", self.on_key_pressed)
+        window.add_controller(key_controller)
+        window.connect("close-request", self.on_close_request)
+        window.set_child(overlay)
+        return window
+
+    # ---- Rendering ----
+
+    def _add_meta_row(self, key: str, value: str, value_class: str = "") -> None:
+        assert self.meta_box is not None
+        row = Gtk.Box(spacing=8)
+        k_lbl = Gtk.Label(label=key, xalign=0)
+        k_lbl.add_css_class("meta-key")
+        k_lbl.set_hexpand(True)
+        v_lbl = Gtk.Label(label=value, xalign=1)
+        v_lbl.add_css_class("meta-val")
+        if value_class:
+            v_lbl.add_css_class(value_class)
+        v_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        v_lbl.set_max_width_chars(28)
+        row.append(k_lbl)
+        row.append(v_lbl)
+        self.meta_box.append(row)
+
+    def _render_torrent_row(self, item: TorrentItem) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        row.add_css_class("torrent-row")
+
+        top = Gtk.Box(spacing=8)
+        title = Gtk.Label(label=item.name, xalign=0)
+        title.add_css_class("row-title")
+        title.set_hexpand(True)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_max_width_chars(30)
+
+        pct = int(round(max(0.0, min(1.0, item.progress)) * 100))
+        pct_lbl = Gtk.Label(label=f"{pct}%", xalign=1)
+        pct_lbl.add_css_class("row-detail")
+        if pct >= 100 or item.dlspeed > 0:
+            pct_lbl.add_css_class("mint")
+        top.append(title)
+        top.append(pct_lbl)
+        row.append(top)
+
+        bar = Gtk.ProgressBar()
+        bar.add_css_class("tv-progress")
+        bar.set_fraction(max(0.0, min(1.0, item.progress)))
+        row.append(bar)
+
+        parts = [item.state or "idle"]
+        if item.dlspeed > 0:
+            parts.append(f"↓ {format_speed(item.dlspeed)}")
+        if item.upspeed > 0:
+            parts.append(f"↑ {format_speed(item.upspeed)}")
+        eta = format_eta(item.eta)
+        if eta and pct < 100:
+            parts.append(f"ETA {eta}")
+        detail = Gtk.Label(label=" · ".join(parts), xalign=0)
+        detail.add_css_class("row-detail")
+        row.append(detail)
+        return row
+
+    def render(self) -> None:
+        if self.subtitle_label is None or self.power_switch is None or self.status_card is None:
+            return
+        assert (
+            self.status_spinner is not None
+            and self.status_badge is not None
+            and self.meta_box is not None
+            and self.start_btn is not None
+            and self.running_actions_box is not None
+            and self.open_webui_btn is not None
+            and self.check_btn is not None
+            and self.shutdown_btn is not None
+            and self.check_banner is not None
+            and self.torrents_sep is not None
+            and self.torrents_section is not None
+            and self.torrents_meta is not None
+            and self.torrents_list is not None
+        )
+
+        st = self.state
+        for cls in ("on-accent", "active-accent", "busy-accent", "error-accent"):
+            self.subtitle_label.remove_css_class(cls)
+        for cls in ("connected", "busy", "error"):
+            self.status_card.remove_css_class(cls)
+        for cls in ("off", "connected", "busy", "error"):
+            self.status_badge.remove_css_class(cls)
+
+        is_running_like = st.status in ("on", "active", "error")
+        is_busy = st.status in ("starting", "stopping") or self.busy_op
+
+        self.switch_updating = True
+        self.power_switch.set_active(st.status in ("on", "active", "starting", "error"))
+        self.power_switch.set_sensitive(not is_busy)
+        self.switch_updating = False
+
+        _clear_box(self.meta_box)
+
+        if st.status == "off":
+            self.subtitle_label.set_text("Powered off · Click Start to connect")
+            self.status_spinner.stop()
+            self.status_spinner.set_visible(False)
+            self.status_badge.set_text("󰦞  Powered off")
+            self.status_badge.add_css_class("off")
+            self._add_meta_row("Server region", st.region, "cyan")
+            self._add_meta_row("Kill switch", "Armed (OUTPUT DROP + tun0)", "mint")
+            self._add_meta_row("Downloads", shorten_home(st.downloads_dir))
+        elif st.status == "starting":
+            self.subtitle_label.set_text(f"Connecting Proton VPN ({st.region})…")
+            self.subtitle_label.add_css_class("busy-accent")
+            self.status_card.add_css_class("busy")
+            self.status_spinner.set_visible(True)
+            self.status_spinner.start()
+            self.status_badge.set_text("Starting Proton VPN + qBittorrent…")
+            self.status_badge.add_css_class("busy")
+            self._add_meta_row("Tunnel", "Negotiating WireGuard & NAT-PMP", "amber")
+            self._add_meta_row("Kill switch", "Active before qBittorrent starts", "mint")
+        elif st.status == "stopping":
+            self.subtitle_label.set_text("Shutting down containers…")
+            self.subtitle_label.add_css_class("busy-accent")
+            self.status_card.add_css_class("busy")
+            self.status_spinner.set_visible(True)
+            self.status_spinner.start()
+            self.status_badge.set_text("Shutting down Torrent VPN…")
+            self.status_badge.add_css_class("busy")
+            self._add_meta_row("Action", "Stopping qBittorrent and Gluetun", "amber")
+        elif st.status == "error":
+            self.subtitle_label.set_text("Attention needed · Traffic blocked")
+            self.subtitle_label.add_css_class("error-accent")
+            self.status_card.add_css_class("error")
+            self.status_spinner.stop()
+            self.status_spinner.set_visible(False)
+            self.status_badge.set_text("󰀪  VPN tunnel interrupted")
+            self.status_badge.add_css_class("error")
+            self._add_meta_row("Status", st.error_message or "Gluetun unhealthy", "red")
+            self._add_meta_row("Kill switch", "Holding all torrent traffic blocked", "amber")
+        else:
+            ip_display = st.vpn_ip or "Connected"
+            if st.status == "active":
+                self.subtitle_label.set_text(
+                    f"Proton VPN · ↓ {format_speed(st.dl_speed)}  ↑ {format_speed(st.up_speed)}"
+                )
+                self.subtitle_label.add_css_class("active-accent")
+            else:
+                self.subtitle_label.set_text(f"Protected via Proton VPN · {ip_display}")
+                self.subtitle_label.add_css_class("on-accent")
+            self.status_card.add_css_class("connected")
+            self.status_spinner.stop()
+            self.status_spinner.set_visible(False)
+            self.status_badge.set_text("󰒃  Protected · Proton VPN WireGuard")
+            self.status_badge.add_css_class("connected")
+            self._add_meta_row("VPN Exit IP", ip_display, "cyan")
+            port_display = str(st.qbit_port or st.forwarded_port or "pending")
+            self._add_meta_row("Interface / Port", f"{st.qbit_interface or 'tun0'} · {port_display}", "mint")
+            speed_line = f"↓ {format_speed(st.dl_speed)}  ·  ↑ {format_speed(st.up_speed)}"
+            self._add_meta_row("Transfer", speed_line, "mint" if st.status == "active" else "")
+
+        self.start_btn.set_visible(st.status == "off")
+        self.start_btn.set_sensitive(not is_busy)
+
+        self.running_actions_box.set_visible(is_running_like)
+        self.open_webui_btn.set_sensitive(st.status in ("on", "active") and not is_busy)
+        self.check_btn.set_sensitive(st.status in ("on", "active") and not is_busy and not self.check_busy)
+        self.check_btn.set_label("Checking…" if self.check_busy else "󰒃  Check Leaks")
+        self.shutdown_btn.set_sensitive(not is_busy)
+
+        # Inline banner
+        self.check_banner.remove_css_class("ok")
+        self.check_banner.remove_css_class("fail")
+        if self.transient_error:
+            self.check_banner.set_text(self.transient_error)
+            self.check_banner.add_css_class("fail")
+            self.check_banner.set_visible(True)
+        elif self.check_result is not None:
+            ok, msg = self.check_result
+            self.check_banner.set_text(msg)
+            self.check_banner.add_css_class("ok" if ok else "fail")
+            self.check_banner.set_visible(True)
+        else:
+            self.check_banner.set_visible(False)
+
+        # Torrents section
+        show_torrents = st.status in ("on", "active")
+        self.torrents_sep.set_visible(show_torrents)
+        self.torrents_section.set_visible(show_torrents)
+        if show_torrents:
+            if st.total_count > 0:
+                self.torrents_meta.set_text(f"{st.active_count} active · {st.total_count} total")
+            else:
+                self.torrents_meta.set_text("Idle")
+            _clear_box(self.torrents_list)
+            if st.torrents:
+                for item in st.torrents:
+                    self.torrents_list.append(self._render_torrent_row(item))
+            else:
+                empty = Gtk.Label(
+                    label="No active torrents. Open the Torrent app or click a magnet: link.",
+                    xalign=0,
+                )
+                empty.add_css_class("empty-state")
+                empty.set_wrap(True)
+                self.torrents_list.append(empty)
+
+    # ---- Widget callbacks ----
+
+    def on_power_switch_toggled(self, _switch: Gtk.Switch, desired: bool) -> bool:
+        if self.switch_updating or self.busy_op:
+            return False
+        if desired:
+            self._begin_start(notify=False)
+        else:
+            self._begin_shutdown(notify=False)
+        return True
+
+    def on_open_app_clicked(self, _button: Gtk.Button) -> None:
+        _spawn_detached([str(APP_BIN_PATH)])
+        self.dismiss()
+
+    def on_open_downloads_clicked(self, _button: Gtk.Button) -> None:
+        _spawn_detached(["xdg-open", self.state.downloads_dir])
+        self.dismiss()
+
+    # ---- Dismissal, notifications, lifecycle ----
+
+    def on_key_pressed(self, _controller, keyval: int, _keycode: int, _state) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.dismiss()
+            return True
+        return False
+
+    def on_close_request(self, *_args) -> bool:
+        self.dismiss()
+        return True
+
+    def dismiss(self, *_args) -> None:
+        if self.window is not None and self.window.get_visible():
+            self.window.set_visible(False)
+        self.restore_notifications()
+        if not self.keep_alive:
+            self.stop()
+
+    def suppress_if_visible(self) -> bool:
+        if self.visible():
+            self.suppress_notifications()
+        return GLib.SOURCE_REMOVE
+
+    def suppress_notifications(self) -> None:
+        self.notification_call("AddInhibitor", GLib.Variant("(s)", (APP_ID,)))
+
+    def restore_notifications(self) -> None:
+        self.notification_call("RemoveInhibitor", GLib.Variant("(s)", (APP_ID,)))
+
+    def notification_call(self, method: str, parameters: GLib.Variant) -> None:
+        if self.session_bus is None:
+            return
+        self.session_bus.call(
+            "org.erikreider.swaync.cc",
+            "/org/erikreider/swaync/cc",
+            "org.erikreider.swaync.cc",
+            method,
+            parameters,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            500,
+            None,
+            None,
+        )
+
+    def stop(self, *_args) -> bool:
+        if self.stopped:
+            return GLib.SOURCE_REMOVE
+        self.stopped = True
+        self._stop_event.set()
+        self._wake_event.set()
+        self.restore_notifications()
+        if self.keep_alive:
+            self.keep_alive = False
+            self.release()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+
+def main() -> int:
+    app = TorrentPanel()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
